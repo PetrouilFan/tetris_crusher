@@ -143,8 +143,7 @@ class TetrisGame:
                 if cell != '.':
                     new_row, new_col = row + i, col + j
                     if (new_row >= self.height or new_col < 0 or new_col >= self.width or
-                        (new_row >= 0 and self.board[new_row][new_col] != 0)):
-                        return True
+                        (new_row >= 0 and self.board[new_row][new_col] != 0)):                        return True
         return False
     
     def _place_piece(self):
@@ -157,30 +156,47 @@ class TetrisGame:
                     if board_row >= 0:
                         self.board[board_row][col + j] = ord(cell)
         
-        self.total_pieces_placed += 1
+        self.total_pieces_placed += 1        
+        # Check for game over before clearing lines
+        # If any piece is placed in the top few rows, check for game over
+        if row <= 2:  # If piece was placed in top 3 rows
+            for col_check in range(self.width):
+                if self.board[0][col_check] != 0 or self.board[1][col_check] != 0:
+                    self.game_over = True
+                    return
+        
         self._clear_lines()
         self._update_statistics()
         self._spawn_new_piece()
     
     def _clear_lines(self):
         """Clear completed lines and update score."""
-        lines_to_clear = []
-        for i in range(self.height):
-            if all(cell != 0 for cell in self.board[i]):
-                lines_to_clear.append(i)
+        lines_cleared_count = 0
         
-        # Remove cleared lines
-        for line_index in reversed(lines_to_clear):
-            del self.board[line_index]
-            self.board.insert(0, [0] * self.width)
+        # Keep checking for full lines until no more are found
+        # This handles cases where clearing lines might create new full lines
+        while True:
+            lines_to_clear = []
+            for i in range(self.height):
+                if all(cell != 0 for cell in self.board[i]):
+                    lines_to_clear.append(i)
+            
+            if not lines_to_clear:
+                break
+                
+            # Remove cleared lines from bottom to top
+            for line_index in reversed(lines_to_clear):
+                del self.board[line_index]
+                self.board.insert(0, [0] * self.width)
+            
+            lines_cleared_count += len(lines_to_clear)
         
         # Update score and level
-        lines_cleared = len(lines_to_clear)
-        if lines_cleared > 0:
-            self.lines_cleared += lines_cleared
-            # Tetris scoring system
+        if lines_cleared_count > 0:
+            self.lines_cleared += lines_cleared_count
+            # Tetris scoring system - score based on lines cleared in this turn
             line_scores = [0, 100, 300, 500, 800]
-            self.score += line_scores[min(lines_cleared, 4)] * self.level
+            self.score += line_scores[min(lines_cleared_count, 4)] * self.level
             self.level = self.lines_cleared // 10 + 1
     
     def _update_statistics(self):
