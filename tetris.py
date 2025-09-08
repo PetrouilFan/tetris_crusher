@@ -1,7 +1,9 @@
 import random
+import sys
+import time
 import pygame
 import numpy as np
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, Sequence
 
 class TetrisGame:
     """
@@ -132,9 +134,11 @@ class TetrisGame:
         if self._check_collision(self.current_piece, self.current_position):
             self.game_over = True
     
-    def _check_collision(self, piece: List[str], position: List[int], rotation: int = None) -> bool:
+    def _check_collision(self, piece: Optional[List[str]], position: List[int], rotation: Optional[int] = None) -> bool:
         """Check if a piece collides with the board or other pieces."""
-        if rotation is not None:
+        if piece is None:
+            return True
+        if rotation is not None and self.current_piece_type is not None:
             piece = self.PIECES[self.current_piece_type][rotation]
         
         row, col = position
@@ -149,6 +153,8 @@ class TetrisGame:
     def _place_piece(self):
         """Place the current piece on the board."""
         row, col = self.current_position
+        if self.current_piece is None:
+            return
         for i, piece_row in enumerate(self.current_piece):
             for j, cell in enumerate(piece_row):
                 if cell != '.':
@@ -261,6 +267,8 @@ class TetrisGame:
     def rotate_clockwise(self) -> bool:
         """Rotate the current piece clockwise."""
         new_rotation = (self.current_rotation + 1) % 4
+        if self.current_piece_type is None:
+            return False
         new_piece = self.PIECES[self.current_piece_type][new_rotation]
         
         # Try basic rotation
@@ -335,6 +343,211 @@ class TetrisGame:
         self.__init__(self.width, self.height)
 
 
+class TetrisAI:
+    """Heuristic AI for Tetris following classic (Code Bullet / Dellacherie-inspired) weighted features.
+
+    Weights (sourced from commonly referenced trained heuristic set):
+        lines_cleared_weight    = 0.760666
+        aggregate_height_weight = -0.510066
+        holes_weight            = -0.35663
+        bumpiness_weight        = -0.184483
+
+    The AI examines every possible rotation and horizontal placement for the current piece, performs a
+    simulated hard drop, scores the resulting board, and chooses the move with the highest evaluation.
+    """
+
+    def __init__(self,
+                 w_lines: float = 0.760666,
+                 w_height: float = -0.510066,
+                 w_holes: float = -0.35663,
+                 w_bumpiness: float = -0.184483):
+        self.w_lines = w_lines
+        self.w_height = w_height
+        self.w_holes = w_holes
+        self.w_bumpiness = w_bumpiness
+
+    # ---------- Public API ----------
+    def choose_best_move(self, game: TetrisGame) -> Optional[Dict[str, float]]:
+        """Return best move dict: {rotation: int, col: int} for current piece.
+        Returns None if no legal move (game over)."""
+        if game.game_over or game.current_piece_type is None:
+            return None
+        piece_type = game.current_piece_type
+        best_score = -float('inf')
+        best_move: Optional[Dict[str, float]] = None
+
+        # Consider up to 4 rotations but avoid duplicate shapes (O piece or symmetric states)
+        seen_rotation_shapes: List[List[str]] = []
+        for rotation in range(4):
+            shape = game.PIECES[piece_type][rotation]
+            # Skip duplicate rotation shapes
+            if any(self._shapes_equal(shape, s) for s in seen_rotation_shapes):
+                continue
+            seen_rotation_shapes.append(shape)
+
+            min_col, max_col = self._valid_column_range(shape, game.width)
+            for col in range(min_col, max_col + 1):
+                placement = self._simulate_placement(game, piece_type, rotation, col)
+                if placement is None:
+                    continue
+                board_after, lines_cleared = placement
+                agg_height, holes, bumpiness = self._board_features(board_after)
+                score = (self.w_lines * lines_cleared +
+                         self.w_height * agg_height +
+                         self.w_holes * holes +
+                         self.w_bumpiness * bumpiness)
+                # Tie-breaking preference: fewer holes, lower height
+                if score > best_score or (abs(score - best_score) < 1e-9 and best_move is not None and (holes < best_move['holes'] or (holes == best_move['holes'] and agg_height < best_move['agg_height']))):
+                    best_score = score
+                    best_move = {
+                        'rotation': rotation,
+                        'col': col,
+                        'score': score,
+                        'lines': lines_cleared,
+                        'holes': holes,
+                        'agg_height': agg_height,
+                        'bumpiness': bumpiness
+                    }
+        return best_move
+
+    def execute_move(self, game: TetrisGame, move: Optional[Dict[str, float]]):
+        """Execute the chosen move on the live game (rotate, move horizontally, then hard drop)."""
+        if not move:
+            return
+        target_rotation = move['rotation']
+        # Rotate piece
+        attempts = 0
+        while game.current_rotation != target_rotation and attempts < 6:
+            game.rotate_clockwise()
+            attempts += 1
+        # Horizontal move
+        target_col = move['col']
+        # Determine leftmost occupied column of current rotation to align properly
+        if game.current_piece is None:
+            return
+        left_offset = self._left_offset(game.current_piece)
+        # Current leftmost actual column
+        current_left = game.current_position[1] + left_offset
+        while current_left > target_col:
+            if not game.move_left():
+                break
+            current_left = game.current_position[1] + left_offset
+        while current_left < target_col:
+            if not game.move_right():
+                break
+            current_left = game.current_position[1] + left_offset
+        # Drop
+        game.hard_drop()
+
+    # ---------- Simulation Helpers ----------
+    def _simulate_placement(self, game: TetrisGame, piece_type: str, rotation: int, target_col: int) -> Optional[Tuple[list, int]]:
+        """Simulate dropping piece_type with rotation so that its leftmost occupied cell is at target_col.
+        Returns (board_after, lines_cleared) or None if invalid."""
+        shape = game.PIECES[piece_type][rotation]
+        board = [row.copy() for row in game.board]
+        # Compute horizontal offsets
+        left_off = self._left_offset(shape)
+        right_off = self._right_offset(shape)
+        shape_width = len(shape[0]) - left_off - right_off
+        # Validate column fits
+        if target_col < 0 or target_col + shape_width > game.width:
+            return None
+        # Determine initial row (start above board if needed)
+        row = -self._top_empty_rows(shape)
+        # Drop until collision
+        while True:
+            if self._collision(board, shape, row + 1, target_col - left_off, game.height, game.width):
+                break
+            row += 1
+            if row > game.height:  # Safety
+                return None
+        # Final row placement
+        if self._collision(board, shape, row, target_col - left_off, game.height, game.width):
+            return None
+        self._place_on_board(board, shape, row, target_col - left_off)
+        # Count lines cleared
+        full_lines = [r for r in range(game.height) if all(board[r][c] != 0 for c in range(game.width))]
+        lines_cleared = len(full_lines)
+        if lines_cleared:
+            for r in reversed(full_lines):
+                del board[r]
+            for _ in range(lines_cleared):
+                board.insert(0, [0] * game.width)
+        return board, lines_cleared
+
+    def _board_features(self, board: list) -> Tuple[int, int, int]:
+        """Return (aggregate_height, holes, bumpiness)."""
+        height = len(board)
+        width = len(board[0]) if board else 0
+        col_heights = [0] * width
+        holes = 0
+        for c in range(width):
+            block_found = False
+            for r in range(height):
+                if board[r][c] != 0:
+                    if not block_found:
+                        col_heights[c] = height - r
+                        block_found = True
+                else:
+                    if block_found:
+                        holes += 1
+        aggregate_height = sum(col_heights)
+        bumpiness = sum(abs(col_heights[i] - col_heights[i + 1]) for i in range(width - 1))
+        return aggregate_height, holes, bumpiness
+
+    # ---------- Low-level shape / collision utilities ----------
+    def _valid_column_range(self, shape: Sequence[str], board_width: int) -> Tuple[int, int]:
+        left_off = self._left_offset(shape)
+        right_off = self._right_offset(shape)
+        shape_width = len(shape[0]) - left_off - right_off
+        return 0, board_width - shape_width
+
+    def _left_offset(self, shape: Sequence[str]) -> int:
+        for col in range(len(shape[0])):
+            if any(row[col] != '.' for row in shape):
+                return col
+        return 0
+
+    def _right_offset(self, shape: Sequence[str]) -> int:
+        for col in range(len(shape[0]) - 1, -1, -1):
+            if any(row[col] != '.' for row in shape):
+                return len(shape[0]) - 1 - col
+        return 0
+
+    def _top_empty_rows(self, shape: Sequence[str]) -> int:
+        empty = 0
+        for row in shape:
+            if all(c == '.' for c in row):
+                empty += 1
+            else:
+                break
+        return empty
+
+    def _collision(self, board: list, shape: Sequence[str], row: int, col: int, height: int, width: int) -> bool:
+        for r, row_str in enumerate(shape):
+            for c, ch in enumerate(row_str):
+                if ch == '.':
+                    continue
+                br = row + r
+                bc = col + c
+                if br >= height or bc < 0 or bc >= width:
+                    return True
+                if br >= 0 and board[br][bc] != 0:
+                    return True
+        return False
+
+    def _place_on_board(self, board: list, shape: Sequence[str], row: int, col: int):
+        for r, row_str in enumerate(shape):
+            for c, ch in enumerate(row_str):
+                if ch != '.':
+                    br = row + r
+                    if br >= 0:
+                        board[br][col + c] = ord(ch)
+
+    def _shapes_equal(self, a: Sequence[str], b: Sequence[str]) -> bool:
+        return list(a) == list(b)
+
+
 class TetrisRenderer:
     """Simple pygame renderer for human play."""
     
@@ -391,7 +604,10 @@ class TetrisRenderer:
         # Draw current piece
         if self.game.current_piece:
             row, col = self.game.current_position
-            color = self.game.PIECE_COLORS[self.game.current_piece_type]
+            if self.game.current_piece_type is None:
+                color = self.WHITE
+            else:
+                color = self.game.PIECE_COLORS[self.game.current_piece_type]
             for i, piece_row in enumerate(self.game.current_piece):
                 for j, cell in enumerate(piece_row):
                     if cell != '.':
@@ -460,25 +676,18 @@ class TetrisRenderer:
         pygame.display.flip()
 
 
-def main():
-    """Main game loop for human play."""
+def run_human():
     game = TetrisGame()
     renderer = TetrisRenderer(game)
-    
-    # Game timing
     drop_time = 0
-    drop_speed = 500  # milliseconds
-    
+    drop_speed = 500
     running = True
     while running:
         dt = renderer.clock.tick(60)
         drop_time += dt
-        
-        # Handle events
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
-            
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_LEFT:
                     game.move_left()
@@ -491,18 +700,133 @@ def main():
                 elif event.key == pygame.K_SPACE:
                     game.hard_drop()
                 elif event.key == pygame.K_r and game.game_over:
-                    game.reset()
-                    drop_time = 0
-        
-        # Auto drop
+                    game.reset(); drop_time = 0
         if drop_time >= drop_speed and not game.game_over:
+            game.move_down(); drop_time = 0
+        renderer.render()
+    pygame.quit()
+
+
+def run_ai(speed_ms: int = 1, render: bool = True, instant: bool = False):
+    """Run AI autoplay.
+
+    Modes:
+        instant = True  -> AI instantly hard-drops every piece (speed_ms is interval between placements).
+        instant = False -> Realtime mode: AI plans a move and performs rotations/moves gradually while gravity
+                           drops the piece every speed_ms milliseconds (like a human). Use larger speed_ms for slower fall.
+    """
+    if speed_ms < 1:
+        speed_ms = 1
+    game = TetrisGame()
+    renderer = TetrisRenderer(game) if render else None
+    ai = TetrisAI()
+
+    if instant:
+        # Previous instant hard-drop behavior
+        running = True
+        last_action_time = 0.0
+        time_fn = (lambda: pygame.time.get_ticks()) if render else (lambda: time.perf_counter() * 1000.0)
+        while running:
+            if renderer:
+                renderer.clock.tick(60)
+                for event in pygame.event.get():
+                    if event.type == pygame.QUIT:
+                        running = False
+            now = time_fn()
+            if not game.game_over and (now - last_action_time) >= speed_ms:
+                move = ai.choose_best_move(game)
+                if move:
+                    ai.execute_move(game, move)
+                last_action_time = now
+            if renderer:
+                renderer.render()
+            if game.game_over:
+                if renderer:
+                    pygame.time.delay(1000)
+                running = False
+        if renderer:
+            pygame.quit()
+        print(f"AI final score: {game.score} lines: {game.lines_cleared} pieces: {game.total_pieces_placed}")
+        return
+
+    # Realtime mode
+    drop_speed = speed_ms  # gravity interval
+    drop_time = 0
+    planned_move: Optional[Dict[str, float]] = None
+    last_piece_count = game.total_pieces_placed
+    running = True
+    while running:
+        dt = 0
+        if renderer:
+            dt = renderer.clock.tick(60)
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    running = False
+        else:
+            # Headless approximate timing
+            dt = 16  # ~60fps step
+        drop_time += dt
+
+        if game.game_over:
+            if renderer:
+                renderer.render()
+                pygame.time.delay(1000)
+                pygame.quit()
+            print(f"AI final score: {game.score} lines: {game.lines_cleared} pieces: {game.total_pieces_placed}")
+            return
+
+        # Detect new piece spawn
+        if game.total_pieces_placed != last_piece_count:
+            # Last piece just locked; next piece will spawn inside _place_piece, so plan after spawn
+            last_piece_count = game.total_pieces_placed
+            planned_move = None
+
+        if planned_move is None:
+            planned_move = ai.choose_best_move(game)
+
+        # Execute step towards planned move (no hard drop)
+        if planned_move and game.current_piece is not None:
+            target_rotation = int(planned_move['rotation'])
+            if game.current_rotation != target_rotation:
+                game.rotate_clockwise()
+            else:
+                # Align horizontally
+                left_offset = ai._left_offset(game.current_piece)
+                current_left = game.current_position[1] + left_offset
+                target_col = int(planned_move['col'])
+                if current_left > target_col:
+                    game.move_left()
+                elif current_left < target_col:
+                    game.move_right()
+                else:
+                    # Optional gentle soft drop assistance
+                    pass
+
+        # Gravity drop
+        if drop_time >= drop_speed:
             game.move_down()
             drop_time = 0
-        
-        # Render
-        renderer.render()
-    
-    pygame.quit()
+
+        if renderer:
+            renderer.render()
+
+
+def main():
+    # Simple CLI: --ai optional speed (ms) and --no-render for headless
+    args = sys.argv[1:]
+    if '--ai' in args:
+        speed = 1
+        if '--speed' in args:
+            try:
+                idx = args.index('--speed')
+                speed = int(args[idx + 1])
+            except Exception:
+                pass
+        instant = '--instant' in args
+        headless = '--no-render' in args
+        run_ai(speed_ms=speed, render=not headless, instant=instant)
+    else:
+        run_human()
 
 
 if __name__ == "__main__":
