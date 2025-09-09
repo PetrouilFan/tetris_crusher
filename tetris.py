@@ -707,16 +707,47 @@ def run_human():
     pygame.quit()
 
 
-def run_ai(speed_ms: int = 1, render: bool = True, instant: bool = False):
+def _speed_percent_to_ms(percent: int) -> int:
+    """Map a user-facing speed percentage (1-100) to a millisecond gravity / action interval.
+
+    Spec:
+        1%   -> same as human default (500 ms between gravity drops)
+        100% -> 1 ms (fastest)
+
+    Linear interpolation is used:
+        ms = 500 - (percent-1) * (499/99)  (clamped to [1, 500])
+    """
+    if percent < 1:
+        percent = 1
+    if percent > 100:
+        percent = 100
+    # (percent-1)/(99) in [0,1]; multiply by 499 to cover 500->1 range
+    ms = 500 - (percent - 1) * (499 / 99)
+    ms_int = int(round(ms))
+    if ms_int < 1:
+        ms_int = 1
+    if ms_int > 500:
+        ms_int = 500
+    return ms_int
+
+
+def run_ai(speed_percent: int = 100, render: bool = True, instant: bool = False):
     """Run AI autoplay.
 
+    Args:
+        speed_percent: 1-100 percentage where
+            1   -> human baseline drop speed (500 ms between gravity drops)
+            100 -> fastest (1 ms) effectively near-instant falling
+        render: show pygame window
+        instant: if True, AI hard-drops each piece immediately; interval between placements still
+                 derived from percentage mapping.
+
     Modes:
-        instant = True  -> AI instantly hard-drops every piece (speed_ms is interval between placements).
-        instant = False -> Realtime mode: AI plans a move and performs rotations/moves gradually while gravity
-                           drops the piece every speed_ms milliseconds (like a human). Use larger speed_ms for slower fall.
+        instant = True  -> AI instantly hard-drops every piece (converted ms interval between placements).
+        instant = False -> Realtime mode: AI performs rotations/moves gradually while gravity
+                           drops the piece every converted ms interval (like a human at that speed).
     """
-    if speed_ms < 1:
-        speed_ms = 1
+    speed_ms = _speed_percent_to_ms(speed_percent)
     game = TetrisGame()
     renderer = TetrisRenderer(game) if render else None
     ai = TetrisAI()
@@ -812,21 +843,34 @@ def run_ai(speed_ms: int = 1, render: bool = True, instant: bool = False):
 
 
 def main():
-    # Simple CLI: --ai optional speed (ms) and --no-render for headless
+    """Command line interface.
+
+    New default: AI mode runs unless --human-mode is specified.
+
+    Flags:
+        --human-mode          Play manually (was previous default when no flags given)
+        --speed <1-100>       AI speed percentage (default 100 = fastest)
+        --instant             AI instantly hard-drops each piece (ignores gradual movement)
+        --no-render           Run headless (no pygame window) for AI mode
+    """
     args = sys.argv[1:]
-    if '--ai' in args:
-        speed = 1
-        if '--speed' in args:
-            try:
-                idx = args.index('--speed')
-                speed = int(args[idx + 1])
-            except Exception:
-                pass
-        instant = '--instant' in args
-        headless = '--no-render' in args
-        run_ai(speed_ms=speed, render=not headless, instant=instant)
-    else:
+
+    # Human play explicitly requested
+    if '--human-mode' in args:
         run_human()
+        return
+
+    # Otherwise run AI (default)
+    speed_percent = 100
+    if '--speed' in args:
+        try:
+            idx = args.index('--speed')
+            speed_percent = int(args[idx + 1])
+        except Exception:
+            speed_percent = 100  # fall back to default on any parsing issue
+    instant = '--instant' in args
+    headless = '--no-render' in args
+    run_ai(speed_percent=speed_percent, render=not headless, instant=instant)
 
 
 if __name__ == "__main__":
