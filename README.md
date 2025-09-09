@@ -2,6 +2,10 @@
 
 Minimal Tetris implementation with heuristic AI autoplay.
 
+## Screenshot
+
+![Tetris Crusher gameplay](assets/game.png)
+
 ## Usage
 
 By default the program runs the AI.
