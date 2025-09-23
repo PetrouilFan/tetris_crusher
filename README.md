@@ -43,3 +43,31 @@ pip install -r requirements.txt
 
 ## Notes
 The AI uses a classic weighted heuristic (lines cleared, aggregate height, holes, bumpiness). Adjust weights in `TetrisAI` for experimentation.
+
+## Performance
+
+The AI performance can be benchmarked using the included script:
+
+```
+python benchmark_threads.py
+```
+
+This runs multiple games in parallel and reports aggregate statistics.
+
+### Benchmark Results
+
+#### Original Algorithm
+- Wall time (sum): 1509.030s
+- Score (mean): 492,768,073
+- Lines cleared (mean): 7,171
+- Pieces per second (mean): 328.317
+- Lines per second (mean): 134.998
+
+#### Improved Algorithm
+- Wall time (sum): 21,411.892s
+- Score (mean): 1,527,206,812
+- Lines cleared (mean): 12,331
+- Pieces per second (mean): 31.517
+- Lines per second (mean): 13.014
+
+The improved algorithm achieves significantly higher scores and lines cleared but operates at a slower pace, prioritizing strategic placement over speed.
