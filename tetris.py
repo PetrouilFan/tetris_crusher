@@ -79,7 +79,7 @@ class TetrisGame:
         """
         self.width = width
         self.height = height
-        self.board = [[0 for _ in range(width)] for _ in range(height)]
+        self.board = np.zeros((height, width), dtype=int)
         
         # Game state
         self.score = 0
@@ -147,7 +147,7 @@ class TetrisGame:
                 if cell != '.':
                     new_row, new_col = row + i, col + j
                     if (new_row >= self.height or new_col < 0 or new_col >= self.width or
-                        (new_row >= 0 and self.board[new_row][new_col] != 0)):                        return True
+                        (new_row >= 0 and self.board[new_row, new_col] != 0)):                        return True
         return False
     
     def _place_piece(self):
@@ -160,14 +160,14 @@ class TetrisGame:
                 if cell != '.':
                     board_row = row + i
                     if board_row >= 0:
-                        self.board[board_row][col + j] = ord(cell)
+                        self.board[board_row, col + j] = ord(cell)
         
         self.total_pieces_placed += 1        
         # Check for game over before clearing lines
         # If any piece is placed in the top few rows, check for game over
         if row <= 2:  # If piece was placed in top 3 rows
             for col_check in range(self.width):
-                if self.board[0][col_check] != 0 or self.board[1][col_check] != 0:
+                if self.board[0, col_check] != 0 or self.board[1, col_check] != 0:
                     self.game_over = True
                     return
         
@@ -182,18 +182,16 @@ class TetrisGame:
         # Keep checking for full lines until no more are found
         # This handles cases where clearing lines might create new full lines
         while True:
-            lines_to_clear = []
-            for i in range(self.height):
-                if all(cell != 0 for cell in self.board[i]):
-                    lines_to_clear.append(i)
+            full_lines = np.all(self.board != 0, axis=1)
+            lines_to_clear = [i for i, full in enumerate(full_lines) if full]
             
             if not lines_to_clear:
                 break
                 
             # Remove cleared lines from bottom to top
             for line_index in reversed(lines_to_clear):
-                del self.board[line_index]
-                self.board.insert(0, [0] * self.width)
+                self.board = np.delete(self.board, line_index, axis=0)
+                self.board = np.insert(self.board, 0, np.zeros(self.width, dtype=int), axis=0)
             
             lines_cleared_count += len(lines_to_clear)
         
@@ -211,7 +209,7 @@ class TetrisGame:
         self.max_height = 0
         for col in range(self.width):
             for row in range(self.height):
-                if self.board[row][col] != 0:
+                if self.board[row, col] != 0:
                     self.max_height = max(self.max_height, self.height - row)
                     break
         
@@ -220,9 +218,9 @@ class TetrisGame:
         for col in range(self.width):
             filled_found = False
             for row in range(self.height):
-                if self.board[row][col] != 0:
+                if self.board[row, col] != 0:
                     filled_found = True
-                elif filled_found and self.board[row][col] == 0:
+                elif filled_found and self.board[row, col] == 0:
                     self.holes += 1
         
         # Calculate bumpiness (sum of height differences between adjacent columns)
@@ -303,11 +301,11 @@ class TetrisGame:
     def get_board_state(self) -> np.ndarray:
         """Get the current board state as a numpy array for AI training."""
         # Convert board to binary (0 for empty, 1 for filled)
-        return np.array([[1 if cell != 0 else 0 for cell in row] for row in self.board], dtype=np.int8)
+        return (self.board != 0).astype(np.int8)
     
     def get_board_with_current_piece(self) -> np.ndarray:
         """Get board state including the current piece."""
-        board_copy = [row.copy() for row in self.board]
+        board_copy = self.board.copy()
         
         # Add current piece to the board
         if self.current_piece:
@@ -315,9 +313,9 @@ class TetrisGame:
             for i, piece_row in enumerate(self.current_piece):
                 for j, cell in enumerate(piece_row):
                     if cell != '.' and row + i >= 0 and row + i < self.height and col + j >= 0 and col + j < self.width:
-                        board_copy[row + i][col + j] = ord(cell)
+                        board_copy[row + i, col + j] = ord(cell)
         
-        return np.array([[1 if cell != 0 else 0 for cell in row] for row in board_copy], dtype=np.int8)
+        return (board_copy != 0).astype(np.int8)
     
     def get_game_state(self) -> Dict[str, Any]:
         """Get comprehensive game state for AI training."""
@@ -360,11 +358,21 @@ class TetrisAI:
                  w_lines: float = 0.760666,
                  w_height: float = -0.510066,
                  w_holes: float = -0.35663,
-                 w_bumpiness: float = -0.184483):
+                 w_bumpiness: float = -0.184483,
+                 w_landing: float = -0.01,
+                 w_row_trans: float = -0.001,
+                 w_col_trans: float = -0.001,
+                 w_wells: float = -0.001,
+                 w_hole_depth: float = -0.001):
         self.w_lines = w_lines
         self.w_height = w_height
         self.w_holes = w_holes
         self.w_bumpiness = w_bumpiness
+        self.w_landing = w_landing
+        self.w_row_trans = w_row_trans
+        self.w_col_trans = w_col_trans
+        self.w_wells = w_wells
+        self.w_hole_depth = w_hole_depth
 
     # ---------- Public API ----------
     def choose_best_move(self, game: TetrisGame) -> Optional[Dict[str, float]]:
@@ -390,23 +398,29 @@ class TetrisAI:
                 placement = self._simulate_placement(game, piece_type, rotation, col)
                 if placement is None:
                     continue
-                board_after, lines_cleared = placement
-                agg_height, holes, bumpiness = self._board_features(board_after)
+                board_after, lines_cleared, landing_row = placement
+                features = self._board_features(board_after)
+                landing_height = game.height - landing_row
                 score = (self.w_lines * lines_cleared +
-                         self.w_height * agg_height +
-                         self.w_holes * holes +
-                         self.w_bumpiness * bumpiness)
+                         self.w_height * features['aggregate_height'] +
+                         self.w_holes * features['holes'] +
+                         self.w_bumpiness * features['bumpiness'] +
+                         self.w_landing * landing_height +
+                         self.w_row_trans * features['row_transitions'] +
+                         self.w_col_trans * features['col_transitions'] +
+                         self.w_wells * features['wells'] +
+                         self.w_hole_depth * features['hole_depth'])
                 # Tie-breaking preference: fewer holes, lower height
-                if score > best_score or (abs(score - best_score) < 1e-9 and best_move is not None and (holes < best_move['holes'] or (holes == best_move['holes'] and agg_height < best_move['agg_height']))):
+                if score > best_score or (abs(score - best_score) < 1e-9 and best_move is not None and (features['holes'] < best_move['holes'] or (features['holes'] == best_move['holes'] and features['aggregate_height'] < best_move['agg_height']))):
                     best_score = score
                     best_move = {
                         'rotation': rotation,
                         'col': col,
                         'score': score,
                         'lines': lines_cleared,
-                        'holes': holes,
-                        'agg_height': agg_height,
-                        'bumpiness': bumpiness
+                        'holes': features['holes'],
+                        'agg_height': features['aggregate_height'],
+                        'bumpiness': features['bumpiness']
                     }
         return best_move
 
@@ -440,11 +454,11 @@ class TetrisAI:
         game.hard_drop()
 
     # ---------- Simulation Helpers ----------
-    def _simulate_placement(self, game: TetrisGame, piece_type: str, rotation: int, target_col: int) -> Optional[Tuple[list, int]]:
+    def _simulate_placement(self, game: TetrisGame, piece_type: str, rotation: int, target_col: int) -> Optional[Tuple[list, int, int]]:
         """Simulate dropping piece_type with rotation so that its leftmost occupied cell is at target_col.
-        Returns (board_after, lines_cleared) or None if invalid."""
+        Returns (board_after, lines_cleared, landing_row) or None if invalid."""
         shape = game.PIECES[piece_type][rotation]
-        board = [row.copy() for row in game.board]
+        board = game.board.copy()
         # Compute horizontal offsets
         left_off = self._left_offset(shape)
         right_off = self._right_offset(shape)
@@ -466,34 +480,63 @@ class TetrisAI:
             return None
         self._place_on_board(board, shape, row, target_col - left_off)
         # Count lines cleared
-        full_lines = [r for r in range(game.height) if all(board[r][c] != 0 for c in range(game.width))]
-        lines_cleared = len(full_lines)
+        full_lines = np.all(board != 0, axis=1)
+        lines_to_clear = [r for r, full in enumerate(full_lines) if full]
+        lines_cleared = len(lines_to_clear)
         if lines_cleared:
-            for r in reversed(full_lines):
-                del board[r]
-            for _ in range(lines_cleared):
-                board.insert(0, [0] * game.width)
-        return board, lines_cleared
+            for r in reversed(lines_to_clear):
+                board = np.delete(board, r, axis=0)
+                board = np.insert(board, 0, np.zeros(game.width, dtype=int), axis=0)
+        return board, lines_cleared, row
 
-    def _board_features(self, board: list) -> Tuple[int, int, int]:
-        """Return (aggregate_height, holes, bumpiness)."""
-        height = len(board)
-        width = len(board[0]) if board else 0
+    def _board_features(self, board: list) -> Dict[str, float]:
+        """Return dict of board features."""
+        height = board.shape[0]
+        width = board.shape[1]
         col_heights = [0] * width
         holes = 0
+        hole_depth = 0
+        wells = 0
+        row_transitions = 0
+        col_transitions = 0
         for c in range(width):
             block_found = False
             for r in range(height):
-                if board[r][c] != 0:
+                if board[r, c] != 0:
                     if not block_found:
                         col_heights[c] = height - r
                         block_found = True
                 else:
                     if block_found:
                         holes += 1
+                        hole_depth += height - r
+                        # check if well
+                        left_wall = c == 0 or np.any(board[r:, c-1] != 0)
+                        right_wall = c == width-1 or np.any(board[r:, c+1] != 0)
+                        if left_wall and right_wall:
+                            wells += height - r
         aggregate_height = sum(col_heights)
         bumpiness = sum(abs(col_heights[i] - col_heights[i + 1]) for i in range(width - 1))
-        return aggregate_height, holes, bumpiness
+        # row transitions
+        for r in range(height):
+            row = board[r]
+            for c in range(width - 1):
+                if (row[c] == 0) != (row[c+1] == 0):
+                    row_transitions += 1
+        # col transitions
+        for c in range(width):
+            for r in range(height - 1):
+                if (board[r, c] == 0) != (board[r+1, c] == 0):
+                    col_transitions += 1
+        return {
+            'aggregate_height': aggregate_height,
+            'holes': holes,
+            'bumpiness': bumpiness,
+            'row_transitions': row_transitions,
+            'col_transitions': col_transitions,
+            'wells': wells,
+            'hole_depth': hole_depth,
+        }
 
     # ---------- Low-level shape / collision utilities ----------
     def _valid_column_range(self, shape: Sequence[str], board_width: int) -> Tuple[int, int]:
@@ -532,7 +575,7 @@ class TetrisAI:
                 bc = col + c
                 if br >= height or bc < 0 or bc >= width:
                     return True
-                if br >= 0 and board[br][bc] != 0:
+                if br >= 0 and board[br, bc] != 0:
                     return True
         return False
 
@@ -542,7 +585,7 @@ class TetrisAI:
                 if ch != '.':
                     br = row + r
                     if br >= 0:
-                        board[br][col + c] = ord(ch)
+                        board[br, col + c] = ord(ch)
 
     def _shapes_equal(self, a: Sequence[str], b: Sequence[str]) -> bool:
         return list(a) == list(b)
@@ -581,7 +624,7 @@ class TetrisRenderer:
         # Draw placed pieces
         for row in range(self.game.height):
             for col in range(self.game.width):
-                if self.game.board[row][col] != 0:
+                if self.game.board[row, col] != 0:
                     piece_char = chr(self.game.board[row][col])
                     color = self.game.PIECE_COLORS.get(piece_char, self.WHITE)
                     rect = pygame.Rect(col * self.cell_size, row * self.cell_size, 
